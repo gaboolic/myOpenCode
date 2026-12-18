@@ -100,8 +100,26 @@ export const layer = Layer.effect(
     return LocationMiddleware.of((effect) =>
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
+        const ref = requestRef(request);
+        const url = new URL(request.url, "http://localhost");
+        // Only these extension routes accept the old flat directory query. A
+        // workspace request must never silently mutate the local checkout.
+        if (/^\/(api\/)?vcs\/(stage|unstage|commit|push|pull|log)\/?$/.test(url.pathname)) {
+          const query = url.searchParams;
+          if (query.has("workspace") || query.has("workspaceID") || request.headers["x-opencode-workspace"])
+            return yield* new LocationNotFoundError({
+              location: { directory: ref.directory },
+              message: "Git actions require a local location",
+            });
+          const directory = query.get("directory");
+          if (directory && url.pathname.startsWith("/vcs/"))
+            return yield* effect.pipe(
+              Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(directory) }))),
+              locationErrors,
+            );
+        }
         return yield* effect.pipe(
-          Effect.provide(locations.get(requestRef(request))),
+          Effect.provide(locations.get(ref)),
           locationErrors,
         );
       }),

@@ -39,3 +39,31 @@ export const FileStatus = Schema.Struct({
   status: Schema.Literals(["added", "deleted", "modified"]),
 }).annotate({ identifier: "Vcs.FileStatus" })
 export interface FileStatus extends Schema.Schema.Type<typeof FileStatus> {}
+
+export const StageInput = Schema.Struct({
+  files: optional(Schema.Array(Schema.String)),
+}).annotate({ identifier: "Vcs.StageInput" })
+export interface StageInput extends Schema.Schema.Type<typeof StageInput> {}
+
+export const CommitInput = Schema.Struct({
+  message: Schema.String,
+}).annotate({ identifier: "Vcs.CommitInput" })
+export interface CommitInput extends Schema.Schema.Type<typeof CommitInput> {}
+
+export const PushPullInput = Schema.Struct({
+  remote: optional(Schema.String),
+  branch: optional(Schema.String),
+}).annotate({ identifier: "Vcs.PushPullInput" })
+export interface PushPullInput extends Schema.Schema.Type<typeof PushPullInput> {}
+
+export const ActionResult = Schema.Struct({
+  success: Schema.Boolean,
+  output: optional(Schema.String),
+}).annotate({ identifier: "Vcs.ActionResult" })
+export interface ActionResult extends Schema.Schema.Type<typeof ActionResult> {}
+
+export const LogEntry = Schema.Struct({
+  hash: Schema.String,
+  message: Schema.String,
+}).annotate({ identifier: "Vcs.LogEntry" })
+export interface LogEntry extends Schema.Schema.Type<typeof LogEntry> {}

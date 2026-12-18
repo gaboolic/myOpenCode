@@ -3,7 +3,7 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Effect, Layer, Schedule } from "effect"
-import { initGit } from "../../core/test/fixture/git"
+import { gitRemote, initGit } from "../../core/test/fixture/git"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { startServer } from "./fixture/server"
@@ -331,6 +331,120 @@ it.live("maps a failing base provider to HTTP 503 instead of null metadata", () 
       message: "VCS provider could not resolve a review base",
     })
   }),
+)
+
+it.live("keeps Git actions and history protected on both sets of routes", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-vcs-auth-")))
+    const server = yield* serveRoutes({
+      password: crypto.randomUUID(),
+      database: { path: ":memory:" },
+      config: { directory: path.join(tmp.path, "config") },
+      fs: { filewatcher: false },
+      models: { fetch: false },
+    })
+    yield* Effect.promise(async () => {
+      for (const prefix of ["/api/vcs", "/vcs"]) {
+        const url = new URL(`${prefix}/stage`, "http://opencode.local")
+        url.searchParams.set(prefix === "/vcs" ? "directory" : "location[directory]", tmp.path)
+        const post = { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }
+        expect((await server.fetch(url, post)).status).toBe(401)
+        url.pathname = `${prefix}/log`
+        expect((await server.fetch(url)).status).toBe(401)
+      }
+    })
+  }),
+)
+
+it.live("preserves the extension responses outside Git repositories", () =>
+  Effect.gen(function* () {
+    const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-vcs-actions-")))
+    const server = yield* serveRoutes({
+      database: { path: ":memory:" },
+      config: { directory: path.join(tmp.path, "config") },
+      fs: { filewatcher: false },
+      models: { fetch: false },
+    })
+    yield* server.pluginsLoaded(tmp.path)
+    yield* Effect.promise(async () => {
+      const url = new URL("http://opencode.local/vcs/log")
+      url.searchParams.set("directory", tmp.path)
+      expect(await (await server.fetch(url)).json()).toEqual([])
+      for (const action of ["stage", "unstage", "commit", "push", "pull"]) {
+        url.pathname = `/vcs/${action}`
+        const response = await server.fetch(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(action === "commit" ? { message: "test" } : {}),
+        })
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ success: false })
+      }
+    })
+  }),
+)
+
+it.live(
+  "stages literal paths, commits the index, and syncs a single branch with a local remote",
+  () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-vcs-sync-")))
+      const { source } = yield* Effect.promise(() => gitRemote(tmp.path))
+      const server = yield* serveRoutes({
+        database: { path: ":memory:" },
+        config: { directory: path.join(tmp.path, "config") },
+        fs: { filewatcher: false },
+        models: { fetch: false },
+      })
+      yield* server.pluginsLoaded(source)
+      yield* Effect.promise(async () => {
+        const url = new URL("http://opencode.local/api/vcs/log")
+        url.searchParams.set("location[directory]", source)
+        const post = async (action: string, body: object, success: boolean) => {
+          url.pathname = `/api/vcs/${action}`
+          const response = await server.fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          })
+          expect(response.status).toBe(200)
+          expect(await response.json()).toMatchObject({ location: { directory: source }, data: { success } })
+        }
+        await Bun.write(path.join(source, "[a].txt"), "included\n")
+        await Bun.write(path.join(source, "a.txt"), "excluded\n")
+        for (const files of [[], ["../outside"], [":(top)"], ["/outside"], ["a\0b"]])
+          await post("stage", { files }, false)
+        await post("commit", { message: "  " }, false)
+        for (const action of ["push", "pull"]) {
+          await post(action, { remote: "../other" }, false)
+          await post(action, { remote: "missing" }, false)
+          await post(action, { branch: "+main" }, false)
+          await post(action, { branch: ":main" }, false)
+          await post(action, { branch: "--help" }, false)
+        }
+        await post("stage", {}, true)
+        await post("unstage", { files: ["a.txt"] }, true)
+        expect(await $`git diff --cached --name-only`.cwd(source).text()).toBe("[a].txt\n")
+        await post("unstage", {}, true)
+        await post("stage", { files: ["[a].txt"] }, true)
+        const message = "-literal commit subject"
+        await post("commit", { message }, true)
+        expect(await $`git show --format= --name-only HEAD`.cwd(source).text()).toBe("[a].txt\n")
+        await post("push", {}, true)
+        await post("pull", { remote: "origin", branch: "main" }, true)
+        url.pathname = "/api/vcs/log"
+        url.searchParams.set("count", "1")
+        const data = [{ hash: expect.stringMatching(/^[a-f0-9]+$/), message }]
+        expect(await (await server.fetch(url)).json()).toMatchObject({ data })
+        url.pathname = "/vcs/log"
+        url.searchParams.delete("location[directory]")
+        url.searchParams.set("directory", source)
+        expect(await (await server.fetch(url)).json()).toEqual(data)
+        url.searchParams.set("count", "-1")
+        expect((await server.fetch(url)).status).toBe(400)
+      })
+    }),
+  20_000,
 )
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -12,8 +12,8 @@ import { Base, BranchList, FileStatus, Info, Mode } from "@opencode/schema/vcs"
 import { AppProcess } from "@opencode/util/process"
 import { Environment } from "../../environment/index.js"
 import { Location } from "../../location.js"
-import type { Adapter, BranchOptions, DiffOptions, Untracked } from "../../vcs.js"
-import { DiffError } from "../../vcs.js"
+import type { Adapter, BranchOptions, DiffOptions, GitActions, PushPullInput, StageInput, Untracked } from "../../vcs.js"
+import { DiffError, gitProvider } from "../../vcs.js"
 import { gitExecutable } from "../../util/git-executable.js"
 import {
   chunksByFile,
@@ -41,23 +41,27 @@ export const Plugin = define({
     })
 
     yield* ctx.vcs.transform((editor) => {
-      editor.add({
-        id: "git",
-        name: "Git",
-        init: (input) =>
-          Effect.gen(function* () {
-            const result = yield* processes.run(
-              ChildProcess.make(gitExecutable(), ["init"], { cwd: input.worktree, stdin: "ignore" }),
-            )
-            if (result.exitCode !== 0) return yield* Effect.fail(new Error("Git initialization failed"))
-          }),
-        info: () => adapter.info(),
-        base: () => adapter.base(),
-        branches: (input) => adapter.branches({ search: input.search, limit: input.limit }),
-        status: () => adapter.status(),
-        diff: (input) =>
-          adapter.diff(input.mode, { context: input.context, base: input.base, untracked: input.untracked }),
-      })
+      const provider = gitProvider(
+        {
+          id: "git",
+          name: "Git",
+          init: (input) =>
+            Effect.gen(function* () {
+              const result = yield* processes.run(
+                ChildProcess.make(gitExecutable(), ["init"], { cwd: input.worktree, stdin: "ignore" }),
+              )
+              if (result.exitCode !== 0) return yield* Effect.fail(new Error("Git initialization failed"))
+            }),
+          info: () => adapter.info(),
+          base: () => adapter.base(),
+          branches: (input) => adapter.branches({ search: input.search, limit: input.limit }),
+          status: () => adapter.status(),
+          diff: (input) =>
+            adapter.diff(input.mode, { context: input.context, base: input.base, untracked: input.untracked }),
+        },
+        adapter,
+      )
+      editor.add(provider)
     })
   }),
 })
@@ -80,6 +84,12 @@ function make(proc: AppProcess.Interface, input: { directory: string; worktree: 
       return { branch: { current, default: root?.name } } satisfies Info
     }),
     base: () => ctx.git.base(ctx.directory),
+    stage: (input) => ctx.git.index(ctx, "stage", input),
+    unstage: (input) => ctx.git.index(ctx, "unstage", input),
+    commit: (input) => ctx.git.commit(ctx.directory, input.message),
+    push: (input) => ctx.git.sync(ctx.directory, "push", input),
+    pull: (input) => ctx.git.sync(ctx.directory, "pull", input),
+    log: (count) => ctx.git.log(ctx.directory, count),
     branches: Effect.fn("VcsGit.branches")(function* (options?: BranchOptions) {
       return yield* ctx.git.branches(ctx.directory, options)
     }),
@@ -134,7 +144,7 @@ function make(proc: AppProcess.Interface, input: { directory: string; worktree: 
       }
       return yield* diffAgainstRef(ctx, ref, { ...options, target: mode === "committed" ? "HEAD" : undefined })
     }),
-  } satisfies Adapter
+  } satisfies Adapter & GitActions
 }
 
 type Kind = FileStatus["status"]
@@ -207,15 +217,15 @@ const count = (value: string) => {
 
 function makeGit(proc: AppProcess.Interface, env?: Record<string, string>) {
   const run = Effect.fnUntraced(
-    function* (args: string[], opts: { cwd: string; maxOutputBytes?: number }) {
+    function* (args: string[], opts: { cwd: string; maxOutputBytes?: number; stdin?: string; action?: boolean }) {
       const result = yield* proc.run(
         ChildProcess.make(gitExecutable(), [...cfg, ...args], {
           cwd: opts.cwd,
-          env,
+          env: opts.action ? { ...env, GIT_TERMINAL_PROMPT: "0" } : env,
           extendEnv: true,
           stdin: "ignore",
         }),
-        { maxOutputBytes: opts.maxOutputBytes },
+        { maxOutputBytes: opts.maxOutputBytes, maxErrorBytes: opts.action ? 65536 : undefined, stdin: opts.stdin },
       )
       return {
         exitCode: result.exitCode,
@@ -504,7 +514,87 @@ function makeGit(proc: AppProcess.Interface, env?: Record<string, string>) {
     return yield* diffPatch(cwd, [], options, { dropTruncated: false })
   })
 
+  const failure = (output: string) => ({ success: false, output })
+  const execute = Effect.fnUntraced(function* (cwd: string, args: string[], stdin?: string) {
+    const result = yield* run(args, { cwd, stdin, action: true, maxOutputBytes: 65536 })
+    // Git's stderr can include credentials from remote URLs. Never forward it to the client.
+    if (result.exitCode !== 0) return failure("Git operation failed")
+    return { success: true, output: result.text() }
+  })
+
+  const index = Effect.fn("VcsGit.index")(function* (ctx: Ctx, operation: "stage" | "unstage", input: StageInput) {
+    const cwd = ctx.directory
+    // Status returns worktree-relative names. Keep the pathspec and default "." inside this location.
+    const prefix = path.relative(ctx.worktree, cwd).split(path.sep).join("/")
+    const files = (input.files ?? ["."]).map((file) =>
+      prefix && file.startsWith(`${prefix}/`) ? file.slice(prefix.length + 1) : file,
+    )
+    if (!files.length || files.length > 4096) return failure("Invalid file list")
+    for (const file of files) {
+      if (
+        !file.trim() ||
+        file.length > 4096 ||
+        file.startsWith("/") ||
+        /[\\:\0\r\n]/.test(file) ||
+        file.split("/").some((part) => part === ".." || part.toLowerCase() === ".git")
+      )
+        return failure("Expected a relative file path")
+    }
+    // Keep paths out of argv and disable pathspec magic, including wildcards and exclusions.
+    const command = operation === "stage" ? ["add"] : ["restore", "--staged"]
+    return yield* execute(
+      cwd,
+      ["--literal-pathspecs", ...command, "--pathspec-from-file=-", "--pathspec-file-nul"],
+      files.join("\0") + "\0",
+    )
+  })
+
+  const commit = Effect.fn("VcsGit.commit")(function* (cwd: string, message: string) {
+    if (!message.trim() || message.includes("\0") || message.length > 65536) return failure("Invalid commit message")
+    return yield* execute(cwd, ["commit", "-F", "-"], message)
+  })
+
+  const sync = Effect.fn("VcsGit.sync")(function* (cwd: string, operation: "push" | "pull", input: PushPullInput) {
+    const remote = input.remote ?? "origin"
+    if (!/^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/.test(remote) || remote.includes(".."))
+      return failure("Invalid remote name")
+    const name = input.branch ?? (yield* branch(cwd))
+    if (
+      !name ||
+      name.length > 255 ||
+      name === "HEAD" ||
+      name.startsWith("refs/") ||
+      !/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_./-]*$/u.test(name) ||
+      name.includes("..") ||
+      name.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".") || part.endsWith(".lock"))
+    )
+      return failure("Expected a branch name")
+    // Only configured remotes, never an arbitrary URL, path, helper or user-supplied refspec.
+    if (!(yield* lines(["remote"], { cwd })).includes(remote)) return failure("Unknown Git remote")
+    const ref = `refs/heads/${name}`
+    if (operation === "push")
+      return yield* execute(cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", "--", remote, `${ref}:${ref}`])
+    return yield* execute(cwd, ["pull", "--ff-only", "--no-rebase", "--no-recurse-submodules", "--", remote, ref])
+  })
+
+  const log = Effect.fn("VcsGit.log")(function* (cwd: string, count = 10) {
+    if (!Number.isSafeInteger(count) || count < 1) return []
+    const result = yield* run(["log", `--max-count=${Math.min(count, 100)}`, "--format=%h %s", "--", "."], {
+      cwd,
+      maxOutputBytes: 1024 * 1024,
+    })
+    if (result.exitCode !== 0) return []
+    return result.text().split(/\r?\n/).flatMap((line) => {
+      const match = /^([a-f0-9]+) (.*)$/.exec(line)
+      return match ? [{ hash: match[1], message: match[2] }] : []
+    })
+  })
+
   return {
+    index,
+    commit,
+    sync,
+    log,
     branch,
     branches,
     base,

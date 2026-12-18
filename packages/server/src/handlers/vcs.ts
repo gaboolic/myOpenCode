@@ -86,6 +86,18 @@ export const VcsHandler = HttpApiBuilder.group(Api, "server.vcs", (handlers) =>
           }),
         ),
       )
+      .handle("vcs.stage", (ctx) => response(Vcs.Service.use((vcs) => vcs.stage(ctx.payload))))
+      .handle("vcs.unstage", (ctx) => response(Vcs.Service.use((vcs) => vcs.unstage(ctx.payload))))
+      .handle("vcs.commit", (ctx) => response(Vcs.Service.use((vcs) => vcs.commit(ctx.payload))))
+      .handle("vcs.push", (ctx) => response(Vcs.Service.use((vcs) => vcs.push(ctx.payload))))
+      .handle("vcs.pull", (ctx) => response(Vcs.Service.use((vcs) => vcs.pull(ctx.payload))))
+      .handle("vcs.log", (ctx) => response(Vcs.Service.use((vcs) => vcs.log(ctx.query.count))))
+      .handle("vcs.legacy.stage", (ctx) => Vcs.Service.use((vcs) => vcs.stage(ctx.payload)))
+      .handle("vcs.legacy.unstage", (ctx) => Vcs.Service.use((vcs) => vcs.unstage(ctx.payload)))
+      .handle("vcs.legacy.commit", (ctx) => Vcs.Service.use((vcs) => vcs.commit(ctx.payload)))
+      .handle("vcs.legacy.push", (ctx) => Vcs.Service.use((vcs) => vcs.push(ctx.payload)))
+      .handle("vcs.legacy.pull", (ctx) => Vcs.Service.use((vcs) => vcs.pull(ctx.payload)))
+      .handle("vcs.legacy.log", (ctx) => Vcs.Service.use((vcs) => vcs.log(ctx.query.count)))
       .handle("vcs.diff", (ctx) =>
         response(
           Effect.gen(function* () {

@@ -5,7 +5,19 @@ import { Cause, Context, Effect, FiberSet, Layer, Schema, Semaphore, Stream } fr
 import type { VcsDefinition, VcsEditor } from "@opencode/plugin/effect/vcs"
 import { FileDiff } from "@opencode/schema/file-diff"
 import { FileSystem } from "@opencode/schema/filesystem"
-import { Base, BranchList, FileStatus, Info, Mode, Untracked } from "@opencode/schema/vcs"
+import {
+  ActionResult,
+  Base,
+  BranchList,
+  CommitInput,
+  FileStatus,
+  Info,
+  LogEntry,
+  Mode,
+  PushPullInput,
+  StageInput,
+  Untracked,
+} from "@opencode/schema/vcs"
 import { VcsEvent } from "@opencode/schema/vcs-event"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -16,7 +28,7 @@ import { Bus } from "./bus.js"
 import { State } from "./state.js"
 import { emptyPatch, MAX_TOTAL_PATCH_BYTES, PATCH_CONTEXT_LINES } from "./vcs/patch.js"
 
-export { Base, BranchList, FileStatus, Info, Mode, Untracked }
+export { ActionResult, Base, BranchList, CommitInput, FileStatus, Info, LogEntry, Mode, PushPullInput, StageInput, Untracked }
 
 export class DiffError extends Schema.TaggedError<DiffError>()("Vcs.DiffError", {
   message: Schema.String,
@@ -45,13 +57,30 @@ export interface Adapter {
   readonly diff: (mode: Mode, options?: DiffOptions) => Effect.Effect<FileDiff.Info[], DiffError>
 }
 
-export interface Interface extends Adapter, State.Transformable<VcsEditor> {
+export interface GitActions {
+  readonly stage: (input: StageInput) => Effect.Effect<ActionResult>
+  readonly unstage: (input: StageInput) => Effect.Effect<ActionResult>
+  readonly commit: (input: CommitInput) => Effect.Effect<ActionResult>
+  readonly push: (input: PushPullInput) => Effect.Effect<ActionResult>
+  readonly pull: (input: PushPullInput) => Effect.Effect<ActionResult>
+  readonly log: (count?: number) => Effect.Effect<LogEntry[]>
+}
+
+export interface Interface extends Adapter, GitActions, State.Transformable<VcsEditor> {
   readonly base: () => Effect.Effect<Base | null, DiffError>
   readonly initialize: (providerID: string) => Effect.Effect<void, InitializeError>
 }
 
+// Only the built-in Git definition carries this capability. Replacing the provider
+// with a read-only implementation must not silently fall through to native Git.
+const actions = Symbol("Vcs.gitActions")
+interface Provider extends VcsDefinition {
+  readonly [actions]?: GitActions
+}
+export const gitProvider = (definition: VcsDefinition, git: GitActions): Provider => ({ ...definition, [actions]: git })
+
 interface Data {
-  readonly providers: Map<string, VcsDefinition>
+  readonly providers: Map<string, Provider>
   selection?: string
 }
 
@@ -97,6 +126,16 @@ const layer = Layer.effect(
       const id = value.selection ?? vcs?.type
       return id ? value.providers.get(id) : undefined
     }
+    const git = () => {
+      if (!environment.local || vcs?.type !== "git") return
+      const provider = selected()
+      return provider?.id === "git" ? provider[actions] : undefined
+    }
+    const action = (run: (git: GitActions) => Effect.Effect<ActionResult>) =>
+      Effect.suspend(() => {
+        const provider = git()
+        return provider ? run(provider) : Effect.succeed({ success: false, output: "Not a git repository" })
+      })
     const protect = <A>(provider: VcsDefinition, operation: string, effect: Effect.Effect<A, unknown>, fallback: A) =>
       effect.pipe(
         Effect.catchCause((cause) =>
@@ -229,6 +268,12 @@ const layer = Layer.effect(
           )
         return []
       }),
+      stage: (input) => action((provider) => provider.stage(input)),
+      unstage: (input) => action((provider) => provider.unstage(input)),
+      commit: (input) => action((provider) => provider.commit(input)),
+      push: (input) => action((provider) => provider.push(input)),
+      pull: (input) => action((provider) => provider.pull(input)),
+      log: (count) => Effect.suspend(() => git()?.log(count) ?? Effect.succeed([])),
       status: Effect.fn("Vcs.status")(function* () {
         const provider = selected()
         if (provider)
